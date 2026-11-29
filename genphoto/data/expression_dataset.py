@@ -339,6 +339,11 @@ class ExpressionMEAD(Dataset):
     draws the high emotion uniformly. Two arms that differ only in ``label_keys`` therefore see the
     same frames. With the defaults every random draw is the single-axis one, so old configs
     reproduce exactly.
+
+    ``clip_level_keys`` (T-clip, 2026-11-28): those label keys are fed as their clip's median on
+    every frame instead of the frame's own label. Only the conditioning changes; frame selection
+    still uses per-frame values, so the arm sees the same frames as without it. Within a clip their
+    CCL channels are then exactly zero, and only a bridge's two clips differ.
     """
 
     def __init__(
@@ -360,6 +365,7 @@ class ExpressionMEAD(Dataset):
         prompt_templates: Optional[Sequence[str]] = None,
         ramp_keys: Optional[Mapping[str, str]] = None,
         conditioning_layout: str = "broadcast",
+        clip_level_keys: Optional[Sequence[str]] = None,
     ) -> None:
         self.root_path = root_path
         self.sample_n_frames = sample_n_frames
@@ -376,6 +382,9 @@ class ExpressionMEAD(Dataset):
             raise ValueError(f"conditioning_layout must be 'broadcast', or 'thin' with one label key; "
                              f"got {conditioning_layout!r} with {self.label_keys}.")
         self.conditioning_layout = conditioning_layout
+        self.clip_level_keys = list(clip_level_keys or [])
+        if any(k not in self.label_keys for k in self.clip_level_keys):
+            raise ValueError(f"clip_level_keys {self.clip_level_keys} must be among label_keys {self.label_keys}.")
         self.ramp_keys = {str(e).lower(): str(k) for e, k in dict(ramp_keys or {}).items()}
 
         with open(os.path.join(root_path, annotation_json), "r") as fh:
@@ -389,6 +398,12 @@ class ExpressionMEAD(Dataset):
                 f"No clips found in {annotation_json} after emotion_filter={emotion_filter!r}."
             )
         self.length = len(self.dataset)
+        # Conditioning-only: these keys are fed as the clip's median label on every frame, while
+        # frame selection (ordering, constant pools, bridges) keeps the per-frame values.
+        self.clip_levels = [
+            {k: float(np.median([frame_value(f, k) for f in c["frames"]])) for k in self.clip_level_keys}
+            for c in self.dataset
+        ] if self.clip_level_keys else None
 
         self.sequence_mode_probs = None
         self.constant_pools: Dict[str, list] = {}
@@ -452,8 +467,11 @@ class ExpressionMEAD(Dataset):
         """The field this clip's frames are ordered by (``ramp_keys`` of its emotion, else au12)."""
         return self.ramp_keys.get(clip.get("emotion", "").lower(), "au12")
 
-    def _labels(self, frame_meta) -> List[float]:
-        return [frame_value(frame_meta, k) for k in self.label_keys]
+    def _labels(self, clip_idx: int, frame_idx: int) -> List[float]:
+        """The conditioning values of one frame: its own labels, or its clip's level on clip_level_keys."""
+        meta = self.dataset[clip_idx]["frames"][frame_idx]
+        levels = self.clip_levels[clip_idx] if self.clip_levels else {}
+        return [levels[k] if k in levels else frame_value(meta, k) for k in self.label_keys]
 
     def _sample_sequence_mode(self) -> str:
         modes = list(self.sequence_mode_probs)
@@ -489,14 +507,14 @@ class ExpressionMEAD(Dataset):
             if self.sequence_mode_probs is not None:
                 mode = self._sample_sequence_mode()
             picks = self._train_frames(idx, mode)
-            chosen_intensities = [self._labels(self.dataset[c]["frames"][i]) for c, i in picks]
+            chosen_intensities = [self._labels(c, i) for c, i in picks]
         else:
             clip = self.dataset[idx]
             frame_intensities = self._clip_intensities(idx)
             target_list = clip.get("intensity_list")
             if target_list is None:
                 chosen_indices = _select_intensity_progression(frame_intensities, self.sample_n_frames)
-                chosen_intensities = [self._labels(clip["frames"][i]) for i in chosen_indices]
+                chosen_intensities = [self._labels(idx, i) for i in chosen_indices]
             else:
                 if isinstance(target_list, str):
                     target_list = json.loads(target_list)
@@ -519,7 +537,7 @@ class ExpressionMEAD(Dataset):
                 col = self.label_keys.index(key)
                 chosen_intensities = []
                 for t, i in zip(target_list, chosen_indices):
-                    row = self._labels(clip["frames"][i])
+                    row = self._labels(idx, i)
                     row[col] = float(t)
                     chosen_intensities.append(row)
             picks = [(idx, i) for i in chosen_indices]

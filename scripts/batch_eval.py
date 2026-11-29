@@ -44,6 +44,13 @@ never exactly zero (as in training). Brow experiments vary one brow channel with
 A config with three ``prompt_templates`` generates from all three lists; a single-axis model uses
 the smile list only, so on brow experiments it is the matched null (same units, same noise).
 
+T-clip (2026-11-28). A model trained with clip-level labels on a brow channel never sees that
+channel change within a clip, so its jittered holds would be the unseen input. The inference-config
+key ``exact_hold_channels`` (e.g. ``["brow_raise", "brow_lower"]``) makes those channels' near-
+constant lists exact: a held list becomes [0.02] * 5 and a varied ``*_calibration_jitter`` list
+becomes [level] * 5; ramps are unchanged. Unit ids stay those of the jittered jobs, so units pair
+across models, and the manifest records the commands actually used.
+
 External samples (e.g. a FineFace sweep for the head-to-head) can be scored by
 hand-writing a manifest whose entries use "frames": [png paths] instead of
 "gif": path — the scorer treats the frame list as the sequence.
@@ -106,6 +113,24 @@ def add_holds(jobs: list[dict], varied: tuple[str, ...] = ("intensities",)) -> l
                                              j.get("perm_idx") or 0, 100 + ci])
                 j[ch] = jitter_list(NEUTRAL_LEVEL, rng)
     return jobs
+
+
+EXACT_HOLD_CHANNELS = ("brow_raise", "brow_lower")
+
+
+def exact_holds(job: dict, experiment: str, channels) -> dict:
+    """The job with ``channels`` made exactly constant where its list is near-constant (see the
+    module docstring). The original job, and so its name, is left unchanged."""
+    varied, base = AXIS_EXPERIMENTS.get(experiment, (("intensities",), experiment))
+    out = dict(job)
+    for ch in channels:
+        if ch not in EXACT_HOLD_CHANNELS:
+            raise ValueError(f"exact_hold_channels must be among {EXACT_HOLD_CHANNELS}, got {ch!r}")
+        if ch not in varied:
+            out[ch] = [NEUTRAL_LEVEL] * 5
+        elif base == "calibration_jitter":
+            out[ch] = [float(job["level"])] * 5
+    return out
 
 
 def load_prompts(path: Path, limit: int | None, offset: int = 0) -> list[str]:
@@ -210,11 +235,18 @@ def cmd_generate(args):
         raise ValueError(f"prompt_templates must have 1 or 3 entries, got {templates}")
     layout = cfg.get("conditioning_layout", "broadcast")
     log.info("conditioning channels: %s, layout %s", templates or "smile only (single axis)", layout)
+    exact = list(cfg.get("exact_hold_channels") or [])
+    if exact and len(templates) != 3:
+        raise ValueError("exact_hold_channels needs a three-template (multi-AU) config")
+    if exact:
+        log.info("exact holds on %s (clip-level training labels)", exact)
 
     with manifest_path.open("a") as mf:
         for i, job in enumerate(pending):
             name = job_name(args.experiment, job)
             gif_path = gif_dir / f"{name}.gif"
+            if exact:
+                job = exact_holds(job, args.experiment, exact)
             if len(templates) == 3:
                 intensities = torch.tensor([job[ch] for ch in CHANNELS], dtype=torch.float32).T  # [5, 3]
             else:
@@ -248,6 +280,8 @@ def cmd_generate(args):
             )
             if layout != "broadcast":  # older manifests keep their fields unchanged
                 entry["layout"] = layout
+            if exact:
+                entry["exact_hold_channels"] = exact
             mf.write(json.dumps(entry) + "\n")
             mf.flush()
             log.info("[%d/%d] %s", i + 1, len(pending), name)

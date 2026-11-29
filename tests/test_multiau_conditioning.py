@@ -221,6 +221,87 @@ def test_thin_arm_sees_the_same_frames_as_c():
         assert torch.all(bt["camera_embedding"][:, [1, 2, 4, 5]] == 0)
 
 
+CLIP_KEYS = ["brow_raise", "brow_lower"]
+
+
+def _clip_medians(ds, clip_name):
+    by_id = {c["clip_id"]: i for i, c in enumerate(ds.dataset)}
+    return [[float(np.median([f[k] for f in ds.dataset[by_id[cid]]["frames"]])) for k in CLIP_KEYS]
+            for cid in clip_name.split("+")]
+
+
+def test_clip_level_arm_sees_the_same_frames_and_smile_as_t():
+    t = _dataset(KEYS, TEMPLATES)
+    tc = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS)
+    for seed in range(50):
+        random.seed(seed)
+        bt = t[seed % len(t)]
+        random.seed(seed)
+        bc = tc[seed % len(tc)]
+        assert bc["clip_name"] == bt["clip_name"]
+        assert torch.equal(bc["intensity_values"][:, 0], bt["intensity_values"][:, 0])
+        assert torch.equal(bc["camera_embedding"][:, [0, 3]], bt["camera_embedding"][:, [0, 3]])
+
+
+def test_clip_level_keys_carry_the_clip_median_and_no_change_within_a_clip():
+    tc = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS)
+    seen_single = seen_bridge = 0
+    for seed in range(60):
+        random.seed(seed)
+        b = tc[seed % len(tc)]
+        medians = _clip_medians(tc, b["clip_name"])
+        for row in b["intensity_values"][:, 1:].tolist():
+            assert any(np.allclose(row, m, atol=1e-6) for m in medians), (row, medians)
+        if "+" not in b["clip_name"]:
+            seen_single += 1
+            assert torch.all(b["camera_embedding"][:, [4, 5]] == 0)  # brow CCL: no change in the clip
+            assert torch.all(b["camera_embedding"][:, 1:3] == b["camera_embedding"][:1, 1:3])
+        else:
+            seen_bridge += 1
+    assert seen_single and seen_bridge
+
+
+def test_clip_level_keys_must_be_label_keys():
+    try:
+        _dataset(["au12"], TEMPLATES[:1], clip_level_keys=["brow_raise"])
+    except ValueError:
+        return
+    raise AssertionError("accepted a clip-level key that is not a label key")
+
+
+def test_validation_with_clip_level_keys_keeps_the_smile_targets():
+    tc = _dataset(KEYS, TEMPLATES, is_Train=False, emotion_filter="happy", sequence_mode_probs=None,
+                  clip_level_keys=CLIP_KEYS)
+    b = tc[0]
+    m = _clip_medians(tc, b["clip_name"])[0]
+    assert np.allclose(b["intensity_values"][:, 1:].numpy(), np.array([m] * 5), atol=1e-6)
+
+
+def test_exact_holds_make_near_constant_brow_lists_exact_and_keep_unit_ids():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import batch_eval as be
+    for exp in ("calibration_jitter", "scaled", "raise_calibration_jitter", "lower_scaled", "raise_lower_scaled"):
+        jobs = be.build_jobs(exp, ["a", "b"], [48, 49])
+        for j in jobs:
+            name = be.job_name(exp, j)
+            e = be.exact_holds(j, exp, CLIP_KEYS)
+            assert be.job_name(exp, j) == name  # the original job is untouched
+            assert e["intensities"] == j["intensities"]  # the smile is never changed
+            varied = be.AXIS_EXPERIMENTS.get(exp, (("intensities",), exp))[0]
+            for ch in CLIP_KEYS:
+                if ch not in varied:
+                    assert e[ch] == [be.NEUTRAL_LEVEL] * 5
+                elif exp.endswith("calibration_jitter"):
+                    assert e[ch] == [j["level"]] * 5
+                else:
+                    assert e[ch] == j[ch]  # ramps unchanged
+    try:
+        be.exact_holds(jobs[0], "scaled", ["intensities"])
+    except ValueError:
+        return
+    raise AssertionError("exact holds accepted the smile channel")
+
+
 def test_mismatched_keys_and_templates_are_rejected():
     for keys, temps in ((KEYS, TEMPLATES[:1]), (KEYS[:2], TEMPLATES[:2])):
         try:
