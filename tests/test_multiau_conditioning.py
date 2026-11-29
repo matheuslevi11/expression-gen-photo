@@ -186,6 +186,41 @@ def test_validation_targets_drive_the_clips_own_channel():
     assert v[:, 1].tolist() == [torch.tensor(ds.dataset[0]["frames"][i]["brow_raise"]).float().item() for i in picks]
 
 
+def test_thin_layout_gives_the_key_one_channel_in_each_half():
+    v = torch.rand(5, 1)
+    wide = ed.build_conditioning(v, FakeTok(), FakeEnc(), H, W, TEMPLATES[:1])
+    thin = ed.build_conditioning(v, FakeTok(), FakeEnc(), H, W, TEMPLATES[:1], layout="thin")
+    assert thin.shape == (5, 6, H, W)
+    assert torch.equal(thin[:, 0], wide[:, 0]) and torch.equal(thin[:, 3], wide[:, 3])
+    for ch in (1, 2, 4, 5):
+        assert torch.all(thin[:, ch] == 0)
+
+
+def test_thin_layout_needs_one_key():
+    for call in (lambda: ed.build_conditioning(torch.rand(5, 3), FakeTok(), FakeEnc(), H, W, TEMPLATES, layout="thin"),
+                 lambda: _dataset(KEYS, TEMPLATES, conditioning_layout="thin"),
+                 lambda: _dataset(["au12"], TEMPLATES[:1], conditioning_layout="wide")):
+        try:
+            call()
+        except ValueError:
+            continue
+        raise AssertionError("accepted an invalid layout")
+
+
+def test_thin_arm_sees_the_same_frames_as_c():
+    c = _dataset(["au12"], TEMPLATES[:1])
+    thin = _dataset(["au12"], TEMPLATES[:1], conditioning_layout="thin")
+    for seed in range(30):
+        random.seed(seed)
+        bc = c[seed % len(c)]
+        random.seed(seed)
+        bt = thin[seed % len(thin)]
+        assert bt["clip_name"] == bc["clip_name"]
+        assert torch.equal(bt["intensity_values"], bc["intensity_values"])
+        assert torch.equal(bt["camera_embedding"][:, [0, 3]], bc["camera_embedding"][:, [0, 3]])
+        assert torch.all(bt["camera_embedding"][:, [1, 2, 4, 5]] == 0)
+
+
 def test_mismatched_keys_and_templates_are_rejected():
     for keys, temps in ((KEYS, TEMPLATES[:1]), (KEYS[:2], TEMPLATES[:2])):
         try:

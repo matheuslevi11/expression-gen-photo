@@ -13,6 +13,9 @@ list works (the architecture is hard-coded to 5 frames in the released checkpoin
 Multi-AU checkpoints (E1) set ``prompt_templates`` (one per channel: smile, brow raise, brow lower)
 in the config; ``--intensity_list`` is then 5 rows of 3 values, e.g.
 ``"[[0.0, 0.02, 0.02], [0.25, 0.03, 0.01], ...]"``.
+
+A config may set ``conditioning_layout: thin`` (single key only, the C-thin arm of 2026-11-27):
+it must match the layout the checkpoint was trained with.
 """
 
 import argparse
@@ -53,8 +56,10 @@ class IntensityEmbedding(Dataset):
         sample_size=(256, 384),
         prompt_template: str = "<smile intensity: {value:.3f}>",
         prompt_templates=None,
+        conditioning_layout: str = "broadcast",
     ) -> None:
         self.intensity_values = intensity_values.to(device)
+        self.conditioning_layout = conditioning_layout
         self.tokenizer = tokenizer
         self.text_encoder = text_encoder
         self.device = device
@@ -73,6 +78,7 @@ class IntensityEmbedding(Dataset):
         return build_conditioning(
             self.intensity_values, self.tokenizer, self.text_encoder, H, W,
             prompt_templates=self.prompt_templates, device=self.device,
+            layout=self.conditioning_layout,
         ).to(self.device)  # [f, 6, H, W]
 
 
@@ -171,6 +177,7 @@ def run_inference(
     prompt_template: str = "<smile intensity: {value:.3f}>",
     seed: int = 42,
     prompt_templates=None,
+    conditioning_layout: str = "broadcast",
 ):
     os.makedirs(output_dir, exist_ok=True)
 
@@ -185,6 +192,7 @@ def run_inference(
         sample_size=(height, width),
         prompt_template=prompt_template,
         prompt_templates=prompt_templates,
+        conditioning_layout=conditioning_layout,
     ).load()
     camera_embedding = rearrange(camera_embedding.unsqueeze(0), "b f c h w -> b c f h w")
 
@@ -226,6 +234,7 @@ def main(config_path: str, base_scene: str, intensity_list: str, seed: int = 42)
         device=device,
         seed=seed,
         prompt_templates=cfg.get("prompt_templates"),
+        conditioning_layout=cfg.get("conditioning_layout", "broadcast"),
     )
 
 

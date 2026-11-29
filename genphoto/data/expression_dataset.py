@@ -131,25 +131,35 @@ def build_conditioning(
     target_width: int,
     prompt_templates: Sequence[str],
     device: torch.device = torch.device("cpu"),
+    layout: str = "broadcast",
 ) -> torch.Tensor:
     """The ``[f, 6, H, W]`` expression embedding: 3 physical + 3 CCL channels.
 
     One template: ``intensity_values`` is ``[f, 1]`` and both halves are broadcast, exactly the
     single-axis embedding. Three templates: ``intensity_values`` is ``[f, 3]``; physical channel
     ``k`` carries value ``k`` and CCL channel ``k`` is the CCL map of template ``k``'s prompts.
+
+    ``layout="thin"`` (one template only; the C-thin arm, 2026-11-27) gives the single key the
+    input share one key has in the 3-key layout: physical channel 0 and CCL channel 0 carry it,
+    and the other four channels are zero.
     """
     templates = list(prompt_templates)
     k = len(templates)
     if k not in (1, 3) or intensity_values.dim() != 2 or intensity_values.shape[1] != k:
         raise ValueError(f"Need 1 or 3 prompt templates matching intensity_values [f, k]; got "
                          f"{k} templates and shape {tuple(intensity_values.shape)}.")
+    if layout not in ("broadcast", "thin") or (layout == "thin" and k != 1):
+        raise ValueError(f"layout must be 'broadcast', or 'thin' with one template; got {layout!r} with {k}.")
     physical = create_intensity_embedding(intensity_values, target_height, target_width)
     ccl = torch.cat([
         build_ccl_embedding(intensity_values[:, j:j + 1], tokenizer, text_encoder, target_height,
                             target_width, prompt_template=t, device=device)[:, :1]
         for j, t in enumerate(templates)
     ], dim=1)
-    if k == 1:
+    if layout == "thin":
+        physical = torch.cat((physical[:, :1], torch.zeros_like(physical[:, 1:])), dim=1)
+        ccl = torch.cat((ccl, torch.zeros_like(ccl).expand(-1, 2, -1, -1)), dim=1)
+    elif k == 1:
         ccl = ccl.expand(-1, 3, -1, -1).contiguous()
     return torch.cat((physical.to(ccl.device), ccl), dim=1)
 
@@ -349,6 +359,7 @@ class ExpressionMEAD(Dataset):
         label_keys: Optional[Sequence[str]] = None,
         prompt_templates: Optional[Sequence[str]] = None,
         ramp_keys: Optional[Mapping[str, str]] = None,
+        conditioning_layout: str = "broadcast",
     ) -> None:
         self.root_path = root_path
         self.sample_n_frames = sample_n_frames
@@ -361,6 +372,10 @@ class ExpressionMEAD(Dataset):
         if len(self.prompt_templates) != len(self.label_keys) or len(self.label_keys) not in (1, 3):
             raise ValueError(f"label_keys {self.label_keys} and prompt_templates {self.prompt_templates} "
                              "must have the same length, 1 or 3.")
+        if conditioning_layout not in ("broadcast", "thin") or (conditioning_layout == "thin" and len(self.label_keys) != 1):
+            raise ValueError(f"conditioning_layout must be 'broadcast', or 'thin' with one label key; "
+                             f"got {conditioning_layout!r} with {self.label_keys}.")
+        self.conditioning_layout = conditioning_layout
         self.ramp_keys = {str(e).lower(): str(k) for e, k in dict(ramp_keys or {}).items()}
 
         with open(os.path.join(root_path, annotation_json), "r") as fh:
@@ -533,6 +548,7 @@ class ExpressionMEAD(Dataset):
         camera_embedding = build_conditioning(
             intensity_values, self.tokenizer, self.text_encoder, H, W,
             prompt_templates=self.prompt_templates, device=intensity_values.device,
+            layout=self.conditioning_layout,
         )  # [f, 6, H, W]
 
         return pixel_values, caption, camera_embedding, intensity_values, clip_id

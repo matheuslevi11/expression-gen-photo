@@ -208,7 +208,8 @@ def cmd_generate(args):
     templates = list(cfg.get("prompt_templates") or [])
     if templates and len(templates) not in (1, 3):
         raise ValueError(f"prompt_templates must have 1 or 3 entries, got {templates}")
-    log.info("conditioning channels: %s", templates or "smile only (single axis)")
+    layout = cfg.get("conditioning_layout", "broadcast")
+    log.info("conditioning channels: %s, layout %s", templates or "smile only (single axis)", layout)
 
     with manifest_path.open("a") as mf:
         for i, job in enumerate(pending):
@@ -224,6 +225,7 @@ def cmd_generate(args):
                 text_encoder=pipeline.text_encoder,
                 device=device,
                 prompt_templates=templates or None,
+                conditioning_layout=layout,
             ).load()
             camera_embedding = rearrange(camera_embedding.unsqueeze(0), "b f c h w -> b c f h w")
 
@@ -244,6 +246,8 @@ def cmd_generate(args):
                 channels=len(templates) or 1,
                 **job,
             )
+            if layout != "broadcast":  # older manifests keep their fields unchanged
+                entry["layout"] = layout
             mf.write(json.dumps(entry) + "\n")
             mf.flush()
             log.info("[%d/%d] %s", i + 1, len(pending), name)
