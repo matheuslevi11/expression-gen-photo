@@ -1,5 +1,13 @@
 # Multi-AU T-clip: results (November 29, 2026)
 
+> **Correction notice (December 2, 2026):** two findings below did not replicate with a second training seed; see [`2026-12-02-multi-au-seeds-results.md`](2026-12-02-multi-au-seeds-results.md).
+> - **T-clip's MediaPipe slope gain** over T is +0.0021 here but −0.0019 at seed 142. Pooled with run variation, it is +0.0001 [−0.0041, +0.0044].
+> - **The brow-lower ramp gain** is +0.19 here but +0.06 at seed 142. Pooled, it is +0.12 [−0.08, +0.33].
+>
+> Both were run-to-run variation. So "clip-level brow labels help the brows" is withdrawn: they stay an option, not the default.
+>
+> What holds is that T-clip leaves the top-of-scale smile deficit unchanged (constant 1.0: −0.0008 here, −0.0007 at seed 142). The measurements below remain valid for this run.
+
 Results of the design pre-registered in [2026-11-28 T-clip design](2026-11-28-multi-au-tclip-design.md).
 
 **How the pre-registration was frozen:**
