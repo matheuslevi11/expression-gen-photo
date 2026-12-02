@@ -302,6 +302,70 @@ def test_exact_holds_make_near_constant_brow_lists_exact_and_keep_unit_ids():
     raise AssertionError("exact holds accepted the smile channel")
 
 
+def _draws(ds, n, seed0=0):
+    out = []
+    for seed in range(seed0, seed0 + n):
+        random.seed(seed)
+        out.append(ds[seed % len(ds)])
+    return out
+
+
+def test_random_donor_arm_sees_the_same_frames_and_smile_as_tclip():
+    tc = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS)
+    sh = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS, clip_level_donor="random")
+    for bc, bs in zip(_draws(tc, 50), _draws(sh, 50)):
+        assert bs["clip_name"] == bc["clip_name"]
+        assert torch.equal(bs["intensity_values"][:, 0], bc["intensity_values"][:, 0])
+        assert torch.equal(bs["camera_embedding"][:, [0, 3]], bc["camera_embedding"][:, [0, 3]])
+
+
+def test_random_donor_levels_are_other_clips_levels_drawn_anew():
+    sh = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS, clip_level_donor="random")
+    all_levels = [[sh.clip_levels[i][k] for k in CLIP_KEYS] for i in range(len(sh.dataset))]
+    own = donors = 0
+    seen = set()
+    for b in _draws(sh, 80):
+        rows = b["intensity_values"][:, 1:].tolist()
+        assert all(any(np.allclose(r, l, atol=1e-6) for l in all_levels) for r in rows)
+        if "+" not in b["clip_name"]:
+            assert all(np.allclose(r, rows[0]) for r in rows)  # one donor per source clip
+            donors += 1
+            own += np.allclose(rows[0], _clip_medians(sh, b["clip_name"])[0], atol=1e-6)
+            seen.add(tuple(round(v, 6) for v in rows[0]))
+    # 24 clips: own clip ~1/24 of the time; most clips' levels show up as donors
+    assert donors >= 20 and own <= donors // 4 and len(seen) >= len(sh.dataset) // 2
+
+
+def test_random_donor_leaves_the_global_random_stream_alone():
+    tc = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS)
+    sh = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS, clip_level_donor="random")
+    for ds_pair_seed in range(10):
+        nxt = []
+        for ds in (tc, sh):
+            random.seed(ds_pair_seed)
+            ds[ds_pair_seed % len(ds)]
+            nxt.append(random.random())
+        assert nxt[0] == nxt[1]
+
+
+def test_random_donor_is_reproducible_given_the_torch_seed():
+    rows = []
+    for _ in range(2):
+        torch.manual_seed(3)
+        sh = _dataset(KEYS, TEMPLATES, clip_level_keys=CLIP_KEYS, clip_level_donor="random")
+        rows.append([b["intensity_values"] for b in _draws(sh, 20)])
+    assert all(torch.equal(a, b) for a, b in zip(*rows))
+
+
+def test_random_donor_needs_clip_level_keys():
+    for kw in (dict(clip_level_donor="random"), dict(clip_level_keys=CLIP_KEYS, clip_level_donor="other")):
+        try:
+            _dataset(KEYS, TEMPLATES, **kw)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {kw}")
+
+
 def test_mismatched_keys_and_templates_are_rejected():
     for keys, temps in ((KEYS, TEMPLATES[:1]), (KEYS[:2], TEMPLATES[:2])):
         try:

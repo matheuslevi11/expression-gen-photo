@@ -288,6 +288,11 @@ def _select_bridge_progression(
     return [(0, i) if i < n_low else (1, i - n_low) for i in picks]
 
 
+# T-shuf donors: an offset that keeps the donor RNG's stream unrelated to the global `random` stream,
+# which DataLoader workers seed with the same torch.initial_seed().
+DONOR_SEED_OFFSET = 0x9E3779B97F4A7C15
+
+
 def frame_value(frame_meta: Mapping, key: str) -> float:
     """A frame's label ``key``; ``au12`` falls back to the legacy ``intensity`` field."""
     if key == "au12":
@@ -344,6 +349,12 @@ class ExpressionMEAD(Dataset):
     every frame instead of the frame's own label. Only the conditioning changes; frame selection
     still uses per-frame values, so the arm sees the same frames as without it. Within a clip their
     CCL channels are then exactly zero, and only a bridge's two clips differ.
+
+    ``clip_level_donor`` (T-shuf, 2026-12-02): ``"own"`` (default) feeds each clip its own levels;
+    ``"random"`` feeds each source clip of a sequence the levels of a donor clip drawn uniformly from
+    the dataset, anew for every sample, so the clip-level keys keep their distribution but carry no
+    information about the shown frames. Donors come from a separate RNG seeded from torch's per-
+    process seed, so the global ``random`` stream, and hence frame selection, is unchanged.
     """
 
     def __init__(
@@ -366,6 +377,7 @@ class ExpressionMEAD(Dataset):
         ramp_keys: Optional[Mapping[str, str]] = None,
         conditioning_layout: str = "broadcast",
         clip_level_keys: Optional[Sequence[str]] = None,
+        clip_level_donor: str = "own",
     ) -> None:
         self.root_path = root_path
         self.sample_n_frames = sample_n_frames
@@ -385,6 +397,10 @@ class ExpressionMEAD(Dataset):
         self.clip_level_keys = list(clip_level_keys or [])
         if any(k not in self.label_keys for k in self.clip_level_keys):
             raise ValueError(f"clip_level_keys {self.clip_level_keys} must be among label_keys {self.label_keys}.")
+        if clip_level_donor not in ("own", "random") or (clip_level_donor == "random" and not self.clip_level_keys):
+            raise ValueError(f"clip_level_donor must be 'own', or 'random' with clip_level_keys; got {clip_level_donor!r}.")
+        self.clip_level_donor = clip_level_donor
+        self._donor_rng, self._donor_pid = None, None
         self.ramp_keys = {str(e).lower(): str(k) for e, k in dict(ramp_keys or {}).items()}
 
         with open(os.path.join(root_path, annotation_json), "r") as fh:
@@ -467,10 +483,20 @@ class ExpressionMEAD(Dataset):
         """The field this clip's frames are ordered by (``ramp_keys`` of its emotion, else au12)."""
         return self.ramp_keys.get(clip.get("emotion", "").lower(), "au12")
 
-    def _labels(self, clip_idx: int, frame_idx: int) -> List[float]:
-        """The conditioning values of one frame: its own labels, or its clip's level on clip_level_keys."""
+    def _level_sources(self, clip_indices) -> Dict[int, int]:
+        """For each source clip, the clip whose clip-level labels it gets: itself, or a random donor."""
+        if self.clip_level_donor == "own":
+            return {c: c for c in clip_indices}
+        if self._donor_rng is None or self._donor_pid != os.getpid():  # one stream per worker process
+            self._donor_rng = random.Random(torch.initial_seed() + DONOR_SEED_OFFSET)
+            self._donor_pid = os.getpid()
+        return {c: self._donor_rng.randrange(self.length) for c in dict.fromkeys(clip_indices)}
+
+    def _labels(self, clip_idx: int, frame_idx: int, level_clip: Optional[int] = None) -> List[float]:
+        """The conditioning values of one frame: its own labels, or a clip's level on clip_level_keys
+        (its own clip's, or ``level_clip``'s)."""
         meta = self.dataset[clip_idx]["frames"][frame_idx]
-        levels = self.clip_levels[clip_idx] if self.clip_levels else {}
+        levels = self.clip_levels[clip_idx if level_clip is None else level_clip] if self.clip_levels else {}
         return [levels[k] if k in levels else frame_value(meta, k) for k in self.label_keys]
 
     def _sample_sequence_mode(self) -> str:
@@ -507,14 +533,16 @@ class ExpressionMEAD(Dataset):
             if self.sequence_mode_probs is not None:
                 mode = self._sample_sequence_mode()
             picks = self._train_frames(idx, mode)
-            chosen_intensities = [self._labels(c, i) for c, i in picks]
+            src = self._level_sources([c for c, _ in picks])
+            chosen_intensities = [self._labels(c, i, src[c]) for c, i in picks]
         else:
             clip = self.dataset[idx]
             frame_intensities = self._clip_intensities(idx)
             target_list = clip.get("intensity_list")
+            src = self._level_sources([idx])[idx]
             if target_list is None:
                 chosen_indices = _select_intensity_progression(frame_intensities, self.sample_n_frames)
-                chosen_intensities = [self._labels(idx, i) for i in chosen_indices]
+                chosen_intensities = [self._labels(idx, i, src) for i in chosen_indices]
             else:
                 if isinstance(target_list, str):
                     target_list = json.loads(target_list)
@@ -537,7 +565,7 @@ class ExpressionMEAD(Dataset):
                 col = self.label_keys.index(key)
                 chosen_intensities = []
                 for t, i in zip(target_list, chosen_indices):
-                    row = self._labels(idx, i)
+                    row = self._labels(idx, i, src)
                     row[col] = float(t)
                     chosen_intensities.append(row)
             picks = [(idx, i) for i in chosen_indices]
